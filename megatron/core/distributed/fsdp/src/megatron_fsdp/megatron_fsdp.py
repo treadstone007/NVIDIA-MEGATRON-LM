@@ -109,6 +109,8 @@ def _maybe_setup_delayed_wgrad_for_experts(module, process_post_backward_gradien
 
         return _process_expert_grads
 
+    if module.mlp._process_expert_grads_fn is not None:
+        return
     module.mlp.register_process_expert_grads_fn(_make_process_expert_grads(module.mlp))
 
 

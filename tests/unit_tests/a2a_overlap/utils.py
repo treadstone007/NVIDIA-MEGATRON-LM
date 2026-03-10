@@ -239,7 +239,7 @@ def get_valid_flex_dispatcher_backends():
     elif HAVE_DEEP_EP:
         return ["deepep"]
     else:
-        raise Exception("No valid flex dispatcher backend found")
+        return [None]
 
 
 def get_valid_fp8_flags():
