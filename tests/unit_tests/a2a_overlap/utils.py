@@ -230,8 +230,10 @@ def get_valid_token_dispatcher_types():
     except ImportError:
         return ["alltoall"]
 
+
 def get_valid_flex_dispatcher_backends():
-    from megatron.core.transformer.moe.fused_a2a import HAVE_HYBRIDEP, HAVE_DEEP_EP
+    from megatron.core.transformer.moe.fused_a2a import HAVE_DEEP_EP, HAVE_HYBRIDEP
+
     if HAVE_HYBRIDEP:
         return ["hybridep"]
     elif HAVE_DEEP_EP:

@@ -12,9 +12,9 @@ from megatron.core.utils import is_te_min_version
 from tests.unit_tests.a2a_overlap.utils import (
     deterministic_mode,
     get_test_config,
+    get_valid_flex_dispatcher_backends,
     get_valid_fp8_flags,
     get_valid_token_dispatcher_types,
-    get_valid_flex_dispatcher_backends,
     reset_model,
 )
 from tests.unit_tests.test_utilities import Utils
@@ -66,9 +66,9 @@ def _assert_models_equal(ref_model, test_model):
     for (name_r, param_r), (_, param_t) in zip(
         ref_model.named_parameters(), test_model.named_parameters()
     ):
-        assert torch.equal(param_r.data, param_t.data), (
-            f"[rank {rank}] Parameter mismatch after training: {name_r}"
-        )
+        assert torch.equal(
+            param_r.data, param_t.data
+        ), f"[rank {rank}] Parameter mismatch after training: {name_r}"
 
 
 class TestDelayWgradCompute:
@@ -94,7 +94,12 @@ class TestDelayWgradCompute:
     @pytest.mark.parametrize("flex_dispatcher_backend", get_valid_flex_dispatcher_backends())
     @pytest.mark.parametrize("fp8_flag", get_valid_fp8_flags())
     def test_delay_wgrad_compute_for_te_grouped_gemm(
-        self, num_layers, shared_expert_intermediate_size, dispatcher_type, flex_dispatcher_backend, fp8_flag
+        self,
+        num_layers,
+        shared_expert_intermediate_size,
+        dispatcher_type,
+        flex_dispatcher_backend,
+        fp8_flag,
     ):
         """Verify that delay_wgrad_compute_for_te_grouped_gemm produces identical
         per-step loss and final weights as the non-delayed baseline across multiple
@@ -111,24 +116,15 @@ class TestDelayWgradCompute:
             extra_kwargs["fp8"] = fp8_flag[0]
             extra_kwargs["fp8_recipe"] = fp8_flag[1]
         if shared_expert_intermediate_size is not None:
-            extra_kwargs["moe_shared_expert_intermediate_size"] = (
-                shared_expert_intermediate_size
-            )
+            extra_kwargs["moe_shared_expert_intermediate_size"] = shared_expert_intermediate_size
 
         with deterministic_mode():
-            ref_config = get_test_config(
-                num_layers=num_layers, extra_kwargs=extra_kwargs
-            )
+            ref_config = get_test_config(num_layers=num_layers, extra_kwargs=extra_kwargs)
             ref_model = _build_gpt_model(ref_config)
             init_params = reset_model(ref_model)
 
-            delay_kwargs = {
-                **extra_kwargs,
-                "delay_wgrad_compute_for_te_grouped_gemm": True,
-            }
-            test_config = get_test_config(
-                num_layers=num_layers, extra_kwargs=delay_kwargs
-            )
+            delay_kwargs = {**extra_kwargs, "delay_wgrad_compute_for_te_grouped_gemm": True}
+            test_config = get_test_config(num_layers=num_layers, extra_kwargs=delay_kwargs)
             test_model = _build_gpt_model(test_config)
             reset_model(test_model, init_params)
 
@@ -176,38 +172,25 @@ class TestDelayWgradCompute:
             extra_kwargs["moe_flex_dispatcher_backend"] = flex_dispatcher_backend
             extra_kwargs["moe_router_dtype"] = "fp32"
         if shared_expert_intermediate_size is not None:
-            extra_kwargs["moe_shared_expert_intermediate_size"] = (
-                shared_expert_intermediate_size
-            )
+            extra_kwargs["moe_shared_expert_intermediate_size"] = shared_expert_intermediate_size
 
         with deterministic_mode():
             # Build reference model (no delay) and wrap with FSDP
-            ref_config = get_test_config(
-                num_layers=num_layers, extra_kwargs=extra_kwargs
-            )
+            ref_config = get_test_config(num_layers=num_layers, extra_kwargs=extra_kwargs)
             ref_model = _build_gpt_model(ref_config)
             init_params = reset_model(ref_model)
 
-            ref_fsdp = fully_shard_model(
-                module=ref_model, fsdp_unit_modules=[TransformerLayer]
-            )
+            ref_fsdp = fully_shard_model(module=ref_model, fsdp_unit_modules=[TransformerLayer])
             ref_opt = torch.optim.SGD(ref_fsdp.parameters(), lr=LR)
             ref_opt = fully_shard_optimizer(optimizer=ref_opt)
 
             # Build test model (with delay) and wrap with FSDP
-            delay_kwargs = {
-                **extra_kwargs,
-                "delay_wgrad_compute_for_te_grouped_gemm": True,
-            }
-            test_config = get_test_config(
-                num_layers=num_layers, extra_kwargs=delay_kwargs
-            )
+            delay_kwargs = {**extra_kwargs, "delay_wgrad_compute_for_te_grouped_gemm": True}
+            test_config = get_test_config(num_layers=num_layers, extra_kwargs=delay_kwargs)
             test_model = _build_gpt_model(test_config)
             reset_model(test_model, init_params)
 
-            test_fsdp = fully_shard_model(
-                module=test_model, fsdp_unit_modules=[TransformerLayer]
-            )
+            test_fsdp = fully_shard_model(module=test_model, fsdp_unit_modules=[TransformerLayer])
             test_opt = torch.optim.SGD(test_fsdp.parameters(), lr=LR)
             test_opt = fully_shard_optimizer(optimizer=test_opt)
 
