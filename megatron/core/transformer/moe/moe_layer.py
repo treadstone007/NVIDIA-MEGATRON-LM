@@ -525,11 +525,13 @@ class _RecordExpertDgradCompletion(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, event: torch.cuda.Event, *inputs):
+        """Forward pass that stores the event and passes through inputs unchanged."""
         ctx.event = event
         return inputs[0] if len(inputs) == 1 else inputs
 
     @staticmethod
     def backward(ctx, *grad_outputs):
+        """Backward pass that records the event when expert dgrad completes."""
         ctx.event.record(torch.cuda.current_stream())
         ctx.event = None
         return (None,) + grad_outputs
@@ -548,11 +550,13 @@ class _RegisterDelayedWgradForExperts(torch.autograd.Function):
 
     @staticmethod
     def forward(ctx, module: MoELayer, *inputs):
+        """Forward pass that stores the MoE module and passes through inputs unchanged."""
         ctx.module = module
         return inputs[0] if len(inputs) == 1 else inputs
 
     @staticmethod
     def backward(ctx, *grad_outputs):
+        """Backward pass that executes delayed wgrad computation on a separate stream."""
         module = ctx.module
         event = module._delayed_wgrad_event
         wgrad_stream = module._delayed_wgrad_stream
