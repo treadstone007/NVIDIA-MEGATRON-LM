@@ -561,8 +561,6 @@ class _RegisterDelayedWgradForExperts(torch.autograd.Function):
         event = module._delayed_wgrad_event
         wgrad_stream = module._delayed_wgrad_stream
 
-        event.record(torch.cuda.current_stream())
-
         wgrad_stream.wait_event(event)
         with torch.cuda.stream(wgrad_stream):
             with torch.cuda.nvtx.range("delayed_expert_wgrad"):
