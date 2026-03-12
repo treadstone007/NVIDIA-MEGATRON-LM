@@ -987,7 +987,7 @@ class DynamicInferenceEngine(AbstractEngine):
             self.evicted_request_count += evict_request_ids.numel()
 
         log_probs_iter = log_probs if log_probs else repeat(None)
-        block_allocator = self.context.block_allocator
+        block_allocator = self.context.kv_block_allocator
 
         # Pre-compute step-level block stats (before the per-request loop)
         if self.track_generated_token_events:
@@ -1308,6 +1308,22 @@ class DynamicInferenceEngine(AbstractEngine):
         """
         return {"waits": self._prefix_coordination_waits}
 
+    def _find_mamba_match_count(self, req: DynamicInferenceRequest) -> int:
+        """Find farthest block with cached Mamba state by iterating from the end.
+
+        Not all blocks have Mamba state cached in mamba_hash_to_block_id,
+        only divergence and last-aligned blocks do. Iterating from the end
+        finds the farthest block with cached state, which is the only one
+        needed for restore since Mamba state is cumulative.
+        """
+        if not req.precomputed_block_hashes:
+            return 0
+        mamba_map = self.context.mamba_slot_allocator.hash_to_block_id
+        for i in range(len(req.precomputed_block_hashes) - 1, -1, -1):
+            if req.precomputed_block_hashes[i] in mamba_map:
+                return i + 1
+        return 0
+
     def schedule_waiting_requests(self):
         """Tries to schedule any requests in the waiting pool."""
         if self.enable_chunked_prefill:
@@ -1320,6 +1336,11 @@ class DynamicInferenceEngine(AbstractEngine):
         Perform the same original scheduling logic for non-chunked runs
         """
         prefix_caching_enabled = self.context.enable_prefix_caching
+        mamba_caching_enabled = (
+            prefix_caching_enabled
+            and self.context.is_hybrid_model
+            and self.context.mamba_slot_allocator is not None
+        )
         if prefix_caching_enabled:
             pending_block_hashes = set()
             pending_request_ids = []
@@ -1338,6 +1359,10 @@ class DynamicInferenceEngine(AbstractEngine):
                     pending_request_ids.append(self.waiting_request_ids.popleft())
                     continue
 
+            # Find Mamba prefix match before check_availability (sets skip count)
+            if mamba_caching_enabled:
+                req._mamba_num_matched_blocks = self._find_mamba_match_count(req)
+
             request_can_be_added, request_tokens_can_be_added, kv_cache_available = (
                 self.context.check_availability(req)
             )
@@ -1345,7 +1370,7 @@ class DynamicInferenceEngine(AbstractEngine):
                 # Add these hashes to pending.
                 if prefix_caching_enabled:
                     for block_hash in req.precomputed_block_hashes:
-                        if block_hash not in self.context.block_allocator.hash_to_block_id:
+                        if block_hash not in self.context.kv_block_allocator.kv_hash_to_block_id:
                             pending_block_hashes.add(block_hash)
                 self.context.add_request(req)
                 self._loop.call_soon_threadsafe(
@@ -1377,6 +1402,11 @@ class DynamicInferenceEngine(AbstractEngine):
             - For each request, remaining_prompt_tokens holds the **unprefilled** prompt tokens
         """
         prefix_caching_enabled = self.context.enable_prefix_caching
+        mamba_caching_enabled = (
+            prefix_caching_enabled
+            and self.context.is_hybrid_model
+            and self.context.mamba_slot_allocator is not None
+        )
         if prefix_caching_enabled:
             pending_block_hashes = set()
             pending_request_ids = []
@@ -1404,6 +1434,10 @@ class DynamicInferenceEngine(AbstractEngine):
                     )
                     continue
 
+            # Find Mamba prefix match for non-continuing requests
+            if mamba_caching_enabled and not is_continuing_chunked_prefill:
+                req._mamba_num_matched_blocks = self._find_mamba_match_count(req)
+
             # Use remaining prompt tokens for scheduling decisions
             remaining_len = len(req.remaining_prompt_tokens)
             token_fully_can_be_added = (
@@ -1418,7 +1452,10 @@ class DynamicInferenceEngine(AbstractEngine):
                     # Add these hashes to pending.
                     if prefix_caching_enabled:
                         for block_hash in req.precomputed_block_hashes:
-                            if block_hash not in self.context.block_allocator.hash_to_block_id:
+                            if (
+                                block_hash
+                                not in self.context.kv_block_allocator.kv_hash_to_block_id
+                            ):
                                 pending_block_hashes.add(block_hash)
                     self.context.chunked_prefill_request_id = -1
                     self.context.add_request(req)
@@ -1435,24 +1472,27 @@ class DynamicInferenceEngine(AbstractEngine):
                     # Add these hashes to pending.
                     if prefix_caching_enabled:
                         for block_hash in req.precomputed_block_hashes:
-                            if block_hash not in self.context.block_allocator.hash_to_block_id:
+                            if (
+                                block_hash
+                                not in self.context.kv_block_allocator.kv_hash_to_block_id
+                            ):
                                 pending_block_hashes.add(block_hash)
-                    chunk_length = self.context.max_tokens - self.context.active_token_count
+                    prefill_chunk_length = self.context.max_tokens - self.context.active_token_count
 
                     # If this chunk would leave exactly 1 token for the final chunk, reduce this
                     # chunk by 1 so the final chunk has 2 tokens. This avoids the edge case where
                     # max_seqlen_q=1 which results in a bug with the Flash Attention kernel
                     # See https://github.com/Dao-AILab/flash-attention/issues/1537
-                    if remaining_len - chunk_length == 1 and chunk_length > 1:
-                        chunk_length -= 1
+                    if remaining_len - prefill_chunk_length == 1 and prefill_chunk_length > 1:
+                        prefill_chunk_length -= 1
 
-                    self.context.add_request(req, chunk_length=chunk_length)
+                    self.context.add_request(req, prefill_chunk_length=prefill_chunk_length)
                     self._loop.call_soon_threadsafe(
                         self._loop.create_task, self._notify_cond_for_new_request()
                     )
                     self.context.chunked_prefill_request_id = req.request_id
-                    req.remaining_prompt_tokens = req.remaining_prompt_tokens[chunk_length:]
-                    req.finished_chunk_token_count += chunk_length
+                    req.remaining_prompt_tokens = req.remaining_prompt_tokens[prefill_chunk_length:]
+                    req.finished_chunk_token_count += prefill_chunk_length
                     # Still have tokens to prefill, so we break and keep the
                     # chunked prefill request at the head of the waiting queue
                     # Note that we do not need to continue check the queue, as the tokens are full
@@ -1527,10 +1567,10 @@ class DynamicInferenceEngine(AbstractEngine):
             "kv_stats": kvcache_util_stats,
             "padded_active_token_count": self.context.padded_active_token_count,
             "using_cuda_graph_this_step": self.context.using_cuda_graph_this_step(),
-            "total_active_block_count": self.context.block_allocator.active_count,
-            "total_paused_block_count": self.context.block_allocator.paused_count,
-            "total_active_used_blocks": self.context.block_allocator.get_active_used(),
-            "total_paused_used_blocks": self.context.block_allocator.get_paused_used(),
+            "total_active_block_count": self.context.kv_block_allocator.active_count,
+            "total_paused_block_count": self.context.kv_block_allocator.paused_count,
+            "total_active_used_blocks": self.context.kv_block_allocator.get_active_used(),
+            "total_paused_used_blocks": self.context.kv_block_allocator.get_paused_used(),
         }
 
         context_state = {**pre_step_context_state, **post_step_context_state}
