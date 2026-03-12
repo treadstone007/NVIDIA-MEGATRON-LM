@@ -48,7 +48,6 @@ try:
     from megatron.core.distributed.distributed_data_parallel_config import (
         DistributedDataParallelConfig,
     )
-    from megatron.core.transformer import TransformerLayer
     from megatron.core.utils import is_submodule
 except ImportError:
     # Megatron-LM is not installed, use Megatron-FSDP as a standalone module.
@@ -72,7 +71,7 @@ class TrainingState(Enum):
     IDLE = auto()
 
 
-def _maybe_setup_delayed_wgrad_for_experts(module, process_post_backward_gradients_fn):
+def setup_delayed_wgrad_acc_hook(module, grad_acc_func):
     """Configure delayed wgrad gradient processing for MoE expert parameters.
 
     When ``delay_wgrad_compute_for_te_grouped_gemm`` is enabled on a TransformerLayer,
@@ -89,27 +88,15 @@ def _maybe_setup_delayed_wgrad_for_experts(module, process_post_backward_gradien
             (``_process_post_backward_gradients``) to be called after the delayed
             wgrad computation finishes.
     """
-    if not (isinstance(module, TransformerLayer) and module.is_moe_layer):
+    from functools import partial
+
+    need_backward_dw = getattr(module, "need_backward_dw", lambda: False)
+    if not need_backward_dw():
         return
 
-    if not getattr(module.config, 'delay_wgrad_compute_for_te_grouped_gemm', False):
-        return
-
-    if getattr(module.mlp, '_process_expert_grads_fn', None) is not None:
-        return
-
-    def _make_process_expert_grads(mlp_module):
-        def _process_expert_grads():
-            params = list(mlp_module.experts.parameters())
-            process_post_backward_gradients_fn(params)
-
-        return _process_expert_grads
-
-    expert_params = list(module.mlp.experts.parameters())
-    for p in expert_params:
-        p._fsdp_delay_grad_reduce = True
-
-    module.mlp.register_process_expert_grads_fn(_make_process_expert_grads(module.mlp))
+    for param in module.parameters():
+        if getattr(param, 'skip_backward_post_hook', False):
+            param.post_wgrad_grad_acc_hook = partial(grad_acc_func, [param])
 
 
 class MegatronFSDP(torch.nn.Module):
@@ -753,8 +740,6 @@ class MegatronFSDP(torch.nn.Module):
                 prefetch_order=PrefetchOrder.FORWARD_PASS_ORDER,
             )
 
-            # Set post backward hook for TE grouped gemm if enabled comm overlap
-            _maybe_setup_delayed_wgrad_for_experts(module, _process_post_backward_gradients)
             return args, kwargs
 
         @torch.compiler.disable
@@ -1003,6 +988,8 @@ class MegatronFSDP(torch.nn.Module):
 
         fsdp_modules = []
         for name, module in root_module.named_modules():
+            # Set post backward hook for TE grouped gemm if enabled comm overlap
+            setup_delayed_wgrad_acc_hook(module, _process_post_backward_gradients)
             if self.enable_fine_grained_param_gather_hook:
                 _register_pre_forward_param_unshard_hook(module)
                 _register_pre_backward_param_unshard_hook(module)
@@ -1060,7 +1047,7 @@ class MegatronFSDP(torch.nn.Module):
                     param.register_post_accumulate_grad_hook(
                         lambda p: (
                             None
-                            if getattr(p, '_fsdp_delay_grad_reduce', False)
+                            if getattr(p, 'skip_backward_post_hook', False)
                             else _process_post_backward_gradients([p])
                         )
                     )

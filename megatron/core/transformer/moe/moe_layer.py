@@ -501,18 +501,6 @@ class MoELayer(BaseMoELayer):
 
             set_save_original_input(self.shared_experts.linear_fc1)
 
-    def register_process_expert_grads_fn(self, fn):
-        """Register a callback to process expert gradients after delayed wgrad computation.
-
-        This is used by FSDP to defer the reduce-scatter of expert parameter
-        gradients until the delayed wgrad computation has completed.
-
-        Args:
-            fn: A callable that processes expert gradients (e.g., triggers
-                FSDP reduce-scatter for expert parameters).
-        """
-        self._process_expert_grads_fn = fn
-
 
 class _RecordExpertDgradCompletion(torch.autograd.Function):
     """Autograd function that records a CUDA event when expert data gradients finish.
@@ -569,8 +557,9 @@ class _RegisterDelayedWgradForExperts(torch.autograd.Function):
 
         torch.cuda.current_stream().wait_event(event)
 
-        if module._process_expert_grads_fn is not None:
-            module._process_expert_grads_fn()
+        for param in module.parameters():
+            if getattr(param, "post_wgrad_grad_acc_hook", None) is not None:
+                param.post_wgrad_grad_acc_hook()
 
         ctx.module = None
         return (None,) + grad_outputs
